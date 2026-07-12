@@ -550,7 +550,7 @@ def search_quote_history(search_terms: List[str], limit: int = 5) -> List[Dict]:
     for i, term in enumerate(search_terms):
         param_name = f"term_{i}"
         conditions.append(
-            f"(LOWER(qr.response) LIKE :{param_name} OR "
+            f"(LOWER(qr.request) LIKE :{param_name} OR "
             f"LOWER(q.quote_explanation) LIKE :{param_name})"
         )
         params[param_name] = f"%{term.lower()}%"
@@ -561,7 +561,7 @@ def search_quote_history(search_terms: List[str], limit: int = 5) -> List[Dict]:
     # Final SQL query to join quotes with quote_requests
     query = f"""
         SELECT
-            qr.response AS original_request,
+            qr.request AS original_request,
             q.total_amount,
             q.quote_explanation,
             q.job_type,
@@ -588,45 +588,303 @@ def search_quote_history(search_terms: List[str], limit: int = 5) -> List[Dict]:
 ########################
 ########################
 
+import re as _re
+from pydantic_ai import Agent
+from pydantic_ai.models.openai import OpenAIModel
+from pydantic_ai.providers.openai import OpenAIProvider
 
-# Set up and load your env parameters and instantiate your model.
+# --- Environment setup ---
+dotenv.load_dotenv()
+_API_KEY = os.getenv("UDACITY_OPENAI_API_KEY")
 
-
-"""Set up tools for your agents to use, these should be methods that combine the database functions above
- and apply criteria to them to ensure that the flow of the system is correct."""
-
-
-# Tools for inventory agent
-
-
-# Tools for quoting agent
-
-
-# Tools for ordering agent
-
-
-# Set up your agents and create an orchestration agent that will manage them.
+# --- Shared model via Vocareum OpenAI-compatible proxy ---
+_provider = OpenAIProvider(
+    base_url="https://openai.vocareum.com/v1",
+    api_key=_API_KEY,
+)
+_model = OpenAIModel("gpt-4o-mini", provider=_provider)
 
 
-# Run your test scenarios by writing them here. Make sure to keep track of them.
+# ============================================================
+# AGENT 1: INVENTORY AGENT
+# Checks stock levels, maps requests to catalog items, and
+# triggers restocking when inventory falls below 100 units.
+# ============================================================
+inventory_agent = Agent(
+    _model,
+    system_prompt=(
+        "You are the Inventory Manager at Beaver's Choice Paper Company. "
+        "Your tasks: "
+        "(1) List available inventory as of the request date. "
+        "(2) Identify which catalog items best match the customer's request. "
+        "(3) Flag items with low stock (< 100 units) and recommend restocking. "
+        "Always use EXACT item names from the database."
+    ),
+)
+
+
+@inventory_agent.tool_plain
+def inv_list_all(date: str) -> str:
+    """List every item currently in stock as of the given YYYY-MM-DD date."""
+    inv = get_all_inventory(date)
+    if not inv:
+        return "No items currently in stock."
+    return "\n".join(f"  {name}: {qty} units" for name, qty in sorted(inv.items()))
+
+
+@inventory_agent.tool_plain
+def inv_check_item(item_name: str, date: str) -> str:
+    """Check the stock level for a specific item by its exact database name."""
+    df = get_stock_level(item_name, date)
+    qty = int(df["current_stock"].iloc[0])
+    return f"'{item_name}': {qty} units available as of {date}"
+
+
+@inventory_agent.tool_plain
+def inv_reorder(item_name: str, quantity: int, date: str) -> str:
+    """Place a restock order for a low-stock item. Looks up unit price from catalog."""
+    unit_price = next(
+        (p["unit_price"] for p in paper_supplies if p["item_name"] == item_name), 0.10
+    )
+    total = quantity * unit_price
+    tx_id = create_transaction(item_name, "stock_orders", quantity, total, date)
+    return (
+        f"Restock placed: {quantity}× '{item_name}' @ ${unit_price:.2f} = ${total:.2f}. "
+        f"TX ID: {tx_id}"
+    )
+
+
+@inventory_agent.tool_plain
+def inv_get_cash_balance(date: str) -> str:
+    """Check the company's current cash balance before committing to restock orders."""
+    balance = get_cash_balance(date)
+    return f"Current cash balance as of {date}: ${balance:.2f}"
+
+
+# ============================================================
+# AGENT 2: QUOTE AGENT
+# Searches historical quotes, matches catalog items, and
+# calculates competitive pricing with bulk discounts.
+# ============================================================
+quote_agent = Agent(
+    _model,
+    system_prompt=(
+        "You are the Pricing Specialist at Beaver's Choice Paper Company. "
+        "Generate itemized quotes with these bulk discounts:\n"
+        "  500–999 units total:   5% discount\n"
+        "  1,000–4,999 units:    10% discount\n"
+        "  5,000+ units:         15% discount\n"
+        "Always search historical quotes for comparable orders. "
+        "Map customer descriptions to the closest catalog item name. "
+        "Provide: item name, quantity, unit price, discount %, and line total."
+    ),
+)
+
+
+@quote_agent.tool_plain
+def quote_search_catalog(keyword: str) -> str:
+    """Search the paper catalog for items whose name contains the given keyword."""
+    matches = [p for p in paper_supplies if keyword.lower() in p["item_name"].lower()]
+    if not matches:
+        sample = paper_supplies[:10]
+        return (
+            f"No exact match for '{keyword}'. Sample catalog items:\n"
+            + "\n".join(f"  {p['item_name']}: ${p['unit_price']:.2f}" for p in sample)
+        )
+    return "\n".join(
+        f"  {p['item_name']}: ${p['unit_price']:.2f} ({p['category']})"
+        for p in matches
+    )
+
+
+@quote_agent.tool_plain
+def quote_get_history(search_terms: str) -> str:
+    """Search historical quotes using comma-separated keywords (e.g. 'glossy, A4, cardstock')."""
+    terms = [t.strip() for t in search_terms.split(",") if t.strip()]
+    results = search_quote_history(terms, limit=3)
+    if not results:
+        return "No matching historical quotes found."
+    out = []
+    for r in results:
+        out.append(
+            f"  ${r['total_amount']} | {r['job_type']} | {r['event_type']} "
+            f"| {r['order_size']} order\n"
+            f"  → {r['quote_explanation'][:200]}"
+        )
+    return "Historical quotes:\n" + "\n\n".join(out)
+
+
+@quote_agent.tool_plain
+def quote_check_availability(date: str) -> str:
+    """Get the full available inventory to inform quoting decisions."""
+    inv = get_all_inventory(date)
+    if not inv:
+        return "No inventory available for quoting."
+    return "\n".join(f"  {k}: {v} units" for k, v in sorted(inv.items()))
+
+
+# ============================================================
+# AGENT 3: SALES AGENT
+# Verifies inventory, confirms delivery timelines, and
+# records completed sales transactions in the database.
+# ============================================================
+sales_agent = Agent(
+    _model,
+    system_prompt=(
+        "You are the Sales Fulfillment Agent at Beaver's Choice Paper Company. "
+        "(1) Verify inventory is sufficient for each line item. "
+        "(2) Confirm the estimated delivery date meets the customer's deadline. "
+        "(3) Record each fulfilled line item as a sales transaction in the database. "
+        "For items with insufficient stock: decline and report clearly. "
+        "Use EXACT item names from the database."
+    ),
+)
+
+
+@sales_agent.tool_plain
+def sales_delivery_estimate(order_date: str, quantity: int) -> str:
+    """Estimate the delivery date for an order placed on a given date."""
+    delivery = get_supplier_delivery_date(order_date, quantity)
+    return f"Estimated delivery for {quantity} units ordered on {order_date}: {delivery}"
+
+
+@sales_agent.tool_plain
+def sales_check_stock(item_name: str, date: str) -> str:
+    """Verify available stock for a specific item before recording a sale."""
+    df = get_stock_level(item_name, date)
+    qty = int(df["current_stock"].iloc[0])
+    return f"'{item_name}': {qty} units available as of {date}"
+
+
+@sales_agent.tool_plain
+def sales_record_transaction(
+    item_name: str, quantity: int, total_price: float, date: str
+) -> str:
+    """Record a completed sales transaction if sufficient stock exists."""
+    df = get_stock_level(item_name, date)
+    stock = int(df["current_stock"].iloc[0])
+    if stock < quantity:
+        return (
+            f"SALE DECLINED: '{item_name}' — need {quantity} units, "
+            f"only {stock} available."
+        )
+    tx_id = create_transaction(item_name, "sales", quantity, total_price, date)
+    remaining = stock - quantity
+    return (
+        f"Sale recorded: {quantity}× '{item_name}' = ${total_price:.2f}. "
+        f"Stock remaining: {remaining}. TX ID: {tx_id}"
+    )
+
+
+# ============================================================
+# AGENT 4: ORCHESTRATOR AGENT
+# Synthesizes results from the three specialist agents into
+# a single, professional customer-facing response.
+# ============================================================
+orchestrator_agent = Agent(
+    _model,
+    system_prompt=(
+        "You are the Lead Customer Service Agent at Beaver's Choice Paper Company. "
+        "Synthesize reports from the Inventory, Quote, and Sales teams into a single "
+        "professional, friendly customer response. Include: "
+        "(1) Fulfilled items with itemized pricing and any bulk discount applied. "
+        "(2) Total quoted amount. "
+        "(3) Estimated delivery date. "
+        "(4) Any items that could not be fulfilled and why. "
+        "Be concise, warm, and professional."
+    ),
+)
+
+
+@orchestrator_agent.tool_plain
+def orch_financial_summary(date: str) -> str:
+    """Generate a financial report to provide business context when composing the response."""
+    report = generate_financial_report(date)
+    return (
+        f"Company financial snapshot as of {date}: "
+        f"cash=${report['cash_balance']:.2f}, "
+        f"inventory value=${report['inventory_value']:.2f}, "
+        f"total assets=${report['total_assets']:.2f}"
+    )
+
+
+def _extract_date(text: str) -> str:
+    """Extract the first YYYY-MM-DD date found in a string."""
+    match = _re.search(r"(\d{4}-\d{2}-\d{2})", text)
+    return match.group(1) if match else datetime.now().strftime("%Y-%m-%d")
+
+
+def process_request(request_with_date: str) -> str:
+    """
+    Route a customer request through the sequential 4-agent pipeline:
+      Inventory Agent → Quote Agent → Sales Agent → Orchestrator Agent
+    Returns the orchestrator's synthesized customer response.
+    """
+    date = _extract_date(request_with_date)
+    try:
+        # Step 1 — Inventory Agent: assess availability
+        inv_result = inventory_agent.run_sync(
+            f"Date: {date}\n"
+            f"Customer request:\n{request_with_date}\n\n"
+            "Review current inventory and identify catalog items matching this request. "
+            "Flag low-stock items."
+        )
+
+        # Step 2 — Quote Agent: generate pricing
+        quote_result = quote_agent.run_sync(
+            f"Date: {date}\n"
+            f"Customer request:\n{request_with_date}\n\n"
+            f"Inventory report:\n{inv_result.output}\n\n"
+            "Generate a competitive, itemized quote with applicable bulk discounts."
+        )
+
+        # Step 3 — Sales Agent: fulfill and record
+        sales_result = sales_agent.run_sync(
+            f"Date: {date}\n"
+            f"Customer request:\n{request_with_date}\n\n"
+            f"Inventory report:\n{inv_result.output}\n\n"
+            f"Approved quote:\n{quote_result.output}\n\n"
+            "Record all fulfilled line items as sales transactions."
+        )
+
+        # Step 4 — Orchestrator: compose final response
+        final_result = orchestrator_agent.run_sync(
+            f"Customer request:\n{request_with_date}\n\n"
+            f"Inventory team report:\n{inv_result.output}\n\n"
+            f"Quote team report:\n{quote_result.output}\n\n"
+            f"Sales team report:\n{sales_result.output}\n\n"
+            "Compose a professional response to the customer."
+        )
+        return final_result.output
+
+    except Exception as exc:
+        return f"[System error processing request: {exc}]"
 
 def run_test_scenarios():
     
     print("Initializing Database...")
-    init_database()
+    init_database(db_engine)
     try:
         quote_requests_sample = pd.read_csv("quote_requests_sample.csv")
-        quote_requests_sample["request_date"] = pd.to_datetime(
-            quote_requests_sample["request_date"], format="%m/%d/%y", errors="coerce"
-        )
-        quote_requests_sample.dropna(subset=["request_date"], inplace=True)
-        quote_requests_sample = quote_requests_sample.sort_values("request_date")
+        # pd.to_datetime crashes on Python 3.14; convert to ISO strings via list comprehension
+        _raw_dates = list(quote_requests_sample["request_date"])
+        _iso_dates = []
+        for _d in _raw_dates:
+            try:
+                _dt = datetime.strptime(_d, "%m/%d/%y")
+                _iso_dates.append(_dt.strftime("%Y-%m-%d"))
+            except (ValueError, TypeError):
+                _iso_dates.append(None)
+        quote_requests_sample["request_date_iso"] = _iso_dates
+        quote_requests_sample = quote_requests_sample[
+            quote_requests_sample["request_date_iso"].notna()
+        ].sort_values("request_date_iso")
     except Exception as e:
         print(f"FATAL: Error loading test data: {e}")
         return
 
     # Get initial state
-    initial_date = quote_requests_sample["request_date"].min().strftime("%Y-%m-%d")
+    initial_date = quote_requests_sample["request_date_iso"].min()
     report = generate_financial_report(initial_date)
     current_cash = report["cash_balance"]
     current_inventory = report["inventory_value"]
@@ -641,7 +899,7 @@ def run_test_scenarios():
 
     results = []
     for idx, row in quote_requests_sample.iterrows():
-        request_date = row["request_date"].strftime("%Y-%m-%d")
+        request_date = row["request_date_iso"]
 
         print(f"\n=== Request {idx+1} ===")
         print(f"Context: {row['job']} organizing {row['event']}")
@@ -660,7 +918,7 @@ def run_test_scenarios():
         ############
         ############
 
-        # response = call_your_multi_agent_system(request_with_date)
+        response = process_request(request_with_date)
 
         # Update state
         report = generate_financial_report(request_date)
@@ -684,7 +942,7 @@ def run_test_scenarios():
         time.sleep(1)
 
     # Final report
-    final_date = quote_requests_sample["request_date"].max().strftime("%Y-%m-%d")
+    final_date = quote_requests_sample["request_date_iso"].max()
     final_report = generate_financial_report(final_date)
     print("\n===== FINAL FINANCIAL REPORT =====")
     print(f"Final Cash: ${final_report['cash_balance']:.2f}")

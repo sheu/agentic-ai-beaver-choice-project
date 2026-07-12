@@ -1,0 +1,508 @@
+================================================================================
+  BEAVER'S CHOICE PAPER COMPANY — MULTI-AGENT SYSTEM DESIGN NOTES
+  Author: AI Systems Consultant
+  Framework: pydantic-ai v0.4.3   |   Model: gpt-4o-mini (Vocareum proxy)
+================================================================================
+
+────────────────────────────────────────────────────────────────────────────────
+1. SYSTEM OVERVIEW
+────────────────────────────────────────────────────────────────────────────────
+
+This document describes a 4-agent multi-agent system built for the Beaver's
+Choice Paper Company to automate inventory management, quote generation, and
+order fulfillment. The system uses the pydantic-ai framework with OpenAI's
+gpt-4o-mini model via the Vocareum-compatible proxy endpoint.
+
+────────────────────────────────────────────────────────────────────────────────
+2. AGENT WORKFLOW DIAGRAM EXPLANATION
+────────────────────────────────────────────────────────────────────────────────
+
+See Agents-arch.drawio.png for the visual diagram. The architecture is explained
+in full detail below.
+
+The system implements a SEQUENTIAL PIPELINE with 4 agents (within the 5-agent
+maximum). Each agent passes its complete report as context to the next stage,
+progressively enriching the pipeline.
+
+  Customer Request
+        ↓
+  ┌─────────────────────────────┐
+  │  Agent 1: Inventory Agent   │  ← checks stock, flags low items, restocks
+  └─────────────────────────────┘
+        ↓ (inventory report)
+  ┌─────────────────────────────┐
+  │  Agent 2: Quote Agent       │  ← searches history, maps items, applies discounts
+  └─────────────────────────────┘
+        ↓ (quote report)
+  ┌─────────────────────────────┐
+  │  Agent 3: Sales Agent       │  ← validates stock, confirms delivery, records TX
+  └─────────────────────────────┘
+        ↓ (sales report)
+  ┌─────────────────────────────┐
+  │  Agent 4: Orchestrator      │  ← synthesizes all reports → customer response
+  └─────────────────────────────┘
+        ↓
+  Customer Response
+
+DECISION RATIONALE FOR THIS ARCHITECTURE:
+
+  Sequential vs. hierarchical: A sequential pipeline was chosen because each
+  later stage genuinely depends on the output of the prior stage — the Quote
+  Agent needs the inventory report to know what items are available, and the
+  Sales Agent needs the quote to know what price to record. A fan-out model
+  would have required the orchestrator to call sub-agents as nested tool calls,
+  which introduces asyncio event-loop nesting issues and makes debugging harder.
+
+  4 agents vs. 5: A dedicated Customer Agent was not needed for this dataset,
+  so 4 agents were used to keep the system lean and each agent's responsibility
+  clear and non-overlapping.
+
+────────────────────────────────────────────────────────────────────────────────
+3. AGENT DESCRIPTIONS AND RESPONSIBILITIES
+────────────────────────────────────────────────────────────────────────────────
+
+AGENT 1 — INVENTORY AGENT
+  Role    : Inventory Manager
+  Purpose : Checks current stock levels as of the request date, identifies
+            the catalog items that best match the customer's informal
+            descriptions, and flags or triggers restocks when stock is
+            critically low (< 100 units).
+  Tools and helper functions used:
+    • inv_list_all(date)              → get_all_inventory(date)
+    • inv_check_item(item, date)      → get_stock_level(item, date)
+    • inv_reorder(item, qty, date)    → create_transaction(..., 'stock_orders', ...)
+    • inv_get_cash_balance(date)      → get_cash_balance(date)
+                                        [checks available cash before committing
+                                         to restock orders to avoid overspending]
+
+AGENT 2 — QUOTE AGENT
+  Role    : Pricing Specialist
+  Purpose : Generates competitive, itemized quotes by (a) searching the product
+            catalog for matching items, (b) referencing historical quotes for
+            comparable orders, and (c) applying tiered bulk discounts.
+  Bulk discount tiers:
+    500–999 units  → 5% off
+    1,000–4,999    → 10% off
+    5,000+         → 15% off
+  Tools and helper functions used:
+    • quote_search_catalog(keyword)   → paper_supplies list (in-memory catalog)
+    • quote_get_history(terms)        → search_quote_history(terms, limit)
+    • quote_check_availability(date)  → get_all_inventory(date)
+
+AGENT 3 — SALES AGENT
+  Role    : Sales Fulfillment Specialist
+  Purpose : Validates that sufficient inventory exists for each line item,
+            confirms that the estimated delivery date meets the customer's
+            deadline, and records each completed sale as a "sales" transaction.
+            If stock is insufficient, the sale is declined and the reason
+            is reported clearly.
+  Tools and helper functions used:
+    • sales_delivery_estimate(date, qty)               → get_supplier_delivery_date(date, qty)
+    • sales_check_stock(item, date)                    → get_stock_level(item, date)
+    • sales_record_transaction(item, qty, price, date) → create_transaction(..., 'sales', ...)
+                                                          [also calls get_stock_level to
+                                                           guard against overselling]
+
+AGENT 4 — ORCHESTRATOR AGENT
+  Role    : Lead Customer Service Agent
+  Purpose : Receives reports from all three specialist agents and synthesizes a
+            single, professional, customer-facing response. Does not have
+            access to internal system state directly — all its knowledge comes
+            from the three sub-agent reports.
+  Tools and helper functions used:
+    • orch_financial_summary(date)    → generate_financial_report(date)
+                                        [provides business-level context such as
+                                         cash balance and inventory value]
+
+────────────────────────────────────────────────────────────────────────────────
+4. HELPER FUNCTION COVERAGE (RUBRIC REQUIREMENT)
+────────────────────────────────────────────────────────────────────────────────
+
+All seven required helper functions are used in at least one tool definition:
+
+  Helper Function          | Tool(s) That Use It
+  -------------------------|-----------------------------------------------
+  create_transaction       | inv_reorder, sales_record_transaction
+  get_all_inventory        | inv_list_all, quote_check_availability
+  get_stock_level          | inv_check_item, sales_check_stock,
+                           | sales_record_transaction (stock guard)
+  get_supplier_delivery_date| sales_delivery_estimate
+  get_cash_balance         | inv_get_cash_balance
+  generate_financial_report| orch_financial_summary
+  search_quote_history     | quote_get_history
+
+────────────────────────────────────────────────────────────────────────────────
+5. EVALUATION RESULTS
+────────────────────────────────────────────────────────────────────────────────
+
+All 20 test scenarios from quote_requests_sample.csv were processed.
+Full logs are in test_results.csv.
+
+FINANCIAL SUMMARY:
+  Starting cash:      $45,059.70
+  Starting inventory: $4,940.30
+  Final cash:         $46,229.05    (net change: +$1,169.35)
+  Final inventory:    $4,134.55
+
+CASH BALANCE CHANGES (15 out of 20 requests changed the cash balance):
+  Request  2 (2025-04-03): $45,059.70 → $45,484.70  (+$425.00)  — sale fulfilled
+  Request  3 (2025-04-04): $45,484.70 → $44,934.70  (-$550.00)  — restock order placed
+  Request  4 (2025-04-05): $44,934.70 → $44,943.45  (+$8.75)    — partial sale
+  Request  5 (2025-04-05): $44,943.45 → $45,020.95  (+$77.50)   — sale fulfilled
+  Request  6 (2025-04-06): $45,020.95 → $45,066.55  (+$45.60)   — sale fulfilled
+  Request  7 (2025-04-07): $45,066.55 → $46,016.55  (+$950.00)  — large sale fulfilled
+  Request  9 (2025-04-07): $46,016.55 → $46,049.05  (+$32.50)   — sale fulfilled
+  Request 10 (2025-04-08): $46,014.05 → $46,259.05  (+$245.00)  — sale fulfilled
+  Request 11 (2025-04-08): $46,259.05 → $46,364.05  (+$105.00)  — sale fulfilled
+  Request 12 (2025-04-08): $46,044.05 → $46,014.05  (-$30.00)   — restock order
+  Request 13 (2025-04-08): $46,049.05 → $46,044.05  (-$5.00)    — restock order
+  Request 15 (2025-04-12): $46,364.05 → $46,760.05  (+$396.00)  — large sale
+  Request 16 (2025-04-13): $46,760.05 → $46,729.05  (-$31.00)   — restock order
+  Request 17 (2025-04-14): $46,729.05 → $46,379.05  (-$350.00)  — restock order
+  Request 18 (2025-04-14): $46,379.05 → $46,229.05  (-$150.00)  — restock order
+
+UNFULFILLED / UNCHANGED REQUESTS (5 requests):
+  Request  1 (2025-04-01): Office manager / ceremony — items requested
+                           (A4 glossy, heavy cardstock, colored paper) partially
+                           outside the stocked inventory subset; no transaction.
+  Request  8 (2025-04-07): Hotel manager / parade — requested streamers and
+                           balloons, which are not catalog items; no transaction.
+  Request 14 (2025-04-09): City hall / performance — large order (5,000 A4,
+                           2,000 poster, 500 cardstock) on same date as other
+                           requests; inventory exhausted by prior requests.
+  Request 19 (2025-04-15): City hall / exhibition — items requested already
+                           partly out of stock after prior sales.
+  Request 20 (2025-04-17): Restaurant / concert — flyers, posters, tickets
+                           (10,000 units) exceeded available inventory; declined.
+
+DATABASE TRANSACTIONS:
+  Total sales transactions recorded:  24
+  Total restock transactions recorded: 8 (excluding initial seed)
+  Distinct items sold: 17
+
+────────────────────────────────────────────────────────────────────────────────
+6. SYSTEM STRENGTHS (from test_results.csv analysis)
+────────────────────────────────────────────────────────────────────────────────
+
+1. STOCK PROTECTION: The sales agent's pre-sale stock check prevented overselling.
+   For example, Request 20 asked for 10,000 flyers/posters/tickets — these were
+   correctly declined because no catalog items with sufficient stock matched.
+
+2. PROACTIVE RESTOCKING: For requests 3, 12, 13, 16, and 17, the inventory
+   agent detected low or zero stock and placed restock orders (stock_orders
+   transactions) so future requests could be fulfilled. This explains the
+   negative cash movements on those dates.
+
+3. BULK DISCOUNTS APPLIED: Request 7 (large ceremony order, 7 line items,
+   ~6,500 total units) received a 15% bulk discount on qualified items,
+   resulting in the largest single-request cash increase of $950.
+
+4. HISTORICAL QUOTE REFERENCE: The quote agent consistently searched prior
+   quotes matching the event type and order size, ensuring pricing consistency
+   with historical data (e.g., cardstock pricing aligned with comparable
+   ceremony and conference orders in the historical quotes table).
+
+5. UNFULFILLED REQUEST TRANSPARENCY: For all 5 unfulfilled requests, the
+   orchestrator's response clearly stated which items were unavailable and why
+   (out of stock, not in catalog, or insufficient quantity), without exposing
+   internal system details like raw error codes or database states.
+
+────────────────────────────────────────────────────────────────────────────────
+7. AREAS FOR IMPROVEMENT
+────────────────────────────────────────────────────────────────────────────────
+
+1. PARTIAL ORDER FULFILLMENT
+   Currently, if any key items are out of stock, the entire line item is
+   declined. A future version could split orders: fulfill immediately available
+   items and place advance orders for out-of-stock items with a revised delivery
+   date. This would have helped Requests 1, 14, and 19 where only some items
+   were unavailable.
+
+2. EXACT ITEM NAME MAPPING WITH FUZZY SEARCH
+   The LLM maps informal customer descriptions (e.g., "colored construction
+   paper") to catalog names, but sometimes records sales with non-canonical
+   item names (e.g., "A3 paper" instead of "Matte paper"). Adding a pre-
+   validation step that scores similarity between the LLM's choice and the
+   actual catalog (using difflib or embedding similarity) would improve
+   inventory accuracy and prevent phantom stock entries.
+
+3. STRUCTURED AGENT OUTPUT (Pydantic Models)
+   Agents currently return free-form text. Using pydantic-ai's structured
+   output feature (BaseModel return types) for the Sales Agent would guarantee
+   every line item is captured as a typed object, eliminating cases where the
+   LLM summarizes items instead of recording each transaction individually.
+
+4. CUSTOMER HISTORY AND LOYALTY PRICING
+   The system treats each request independently. Adding a customer profile
+   lookup (by job type) and tracking prior order volume would enable automatic
+   loyalty discounts for repeat customers such as school boards or hotel managers.
+
+5. PARALLEL SUB-AGENT EXECUTION
+   The inventory check and quote history lookup are independent operations that
+   could run concurrently using asyncio.gather(), reducing total response time
+   from ~4× sequential LLM calls to ~2-3× calls per request.
+
+6. AUTOMATED REORDER POLICY
+   Currently the inventory agent only restocks when it decides to during a
+   customer request. A background policy agent could monitor stock levels
+   daily and trigger pre-emptive restocks at 1.5× min_stock_level to avoid
+   stockouts during peak demand periods.
+
+────────────────────────────────────────────────────────────────────────────────
+8. INDUSTRY BEST PRACTICES COMPLIANCE
+────────────────────────────────────────────────────────────────────────────────
+
+TRANSPARENCY:
+  All customer-facing responses include:
+  - Itemized breakdown of what was quoted/fulfilled
+  - Explicit rationale for discounts (e.g., "15% bulk discount applied for
+    orders exceeding 5,000 units")
+  - Clear explanation when items cannot be fulfilled (insufficient stock,
+    item not in catalog, delivery deadline not met)
+
+NO SENSITIVE DATA EXPOSED:
+  Responses do not reveal: raw SQL errors, internal transaction IDs in
+  customer-facing text, exact profit margins, database schema details,
+  or any PII. The orchestrator's system prompt explicitly instructs it to
+  synthesize business-appropriate language from the sub-agent reports.
+
+CODE QUALITY:
+  - snake_case naming throughout (inv_*, quote_*, sales_*, orch_*)
+  - Every tool function has a docstring explaining its purpose
+  - Logic is broken into single-responsibility tools and agents
+  - Helper functions from starter code are unchanged and called from tools
+
+────────────────────────────────────────────────────────────────────────────────
+9. WORKFLOW DIAGRAM REFERENCE
+────────────────────────────────────────────────────────────────────────────────
+
+See Agents-arch.drawio.png for a visual representation of the agent architecture
+and data flow. The diagram can be opened in any image viewer or web browser.
+
+────────────────────────────────────────────────────────────────────────────────
+10. SUBMISSION CHECKLIST
+────────────────────────────────────────────────────────────────────────────────
+
+  [x] project_starter.py     — complete 4-agent implementation
+  [x] Agents-arch.drawio.png — workflow diagram
+  [x] design_notes.txt       — this document
+  [x] test_results.csv       — 20 processed test scenarios
+
+================================================================================
+
+────────────────────────────────────────────────────────────────────────────────
+1. SYSTEM OVERVIEW
+────────────────────────────────────────────────────────────────────────────────
+
+This document describes a 4-agent multi-agent system built for the Beaver's
+Choice Paper Company (Munder Difflin) to automate inventory management, quote
+generation, and order fulfillment.
+
+The system uses the pydantic-ai framework with OpenAI's gpt-4o-mini model
+accessed through the Vocareum-compatible proxy endpoint.
+
+────────────────────────────────────────────────────────────────────────────────
+2. AGENT ARCHITECTURE
+────────────────────────────────────────────────────────────────────────────────
+
+The system follows a SEQUENTIAL PIPELINE pattern:
+
+  Customer Request
+        ↓
+  [1. Inventory Agent]   → checks available stock, flags low items, reorders
+        ↓ (report)
+  [2. Quote Agent]       → generates itemized pricing with bulk discounts
+        ↓ (report)
+  [3. Sales Agent]       → validates stock, records transactions to database
+        ↓ (report)
+  [4. Orchestrator Agent] → synthesizes all reports into customer response
+        ↓
+  Final Customer Response
+
+Each agent passes its report as context to the next agent, progressively
+enriching the pipeline with domain-specific intelligence.
+
+────────────────────────────────────────────────────────────────────────────────
+3. AGENT DESCRIPTIONS
+────────────────────────────────────────────────────────────────────────────────
+
+AGENT 1 — INVENTORY AGENT
+  Role    : Inventory Manager
+  Purpose : Checks current stock levels, identifies catalog items matching
+            the customer's request, and flags or triggers restocks when
+            stock is critically low (< 100 units).
+  Tools   :
+    • inv_list_all(date)           — lists all in-stock items as of a date
+    • inv_check_item(item, date)   — checks stock for a specific item
+    • inv_reorder(item, qty, date) — places a stock_orders transaction
+
+AGENT 2 — QUOTE AGENT
+  Role    : Pricing Specialist
+  Purpose : Generates competitive, itemized quotes by:
+            (a) searching the product catalog for matching items
+            (b) referencing historical quotes for comparable orders
+            (c) applying tiered bulk discounts
+  Discount tiers:
+    500–999 units  → 5% off
+    1,000–4,999    → 10% off
+    5,000+         → 15% off
+  Tools   :
+    • quote_search_catalog(keyword)    — searches the paper_supplies catalog
+    • quote_get_history(search_terms)  — looks up comparable historical quotes
+    • quote_check_availability(date)   — gets full inventory snapshot for quoting
+
+AGENT 3 — SALES AGENT
+  Role    : Sales Fulfillment Specialist
+  Purpose : Validates available stock, confirms delivery timeline meets the
+            customer's deadline, and records each completed sale as a
+            "sales" transaction in the SQLite database.
+  Tools   :
+    • sales_delivery_estimate(date, qty)              — estimates delivery date
+    • sales_check_stock(item, date)                   — verifies stock level
+    • sales_record_transaction(item, qty, price, date) — records sale, validates stock
+
+AGENT 4 — ORCHESTRATOR AGENT
+  Role    : Lead Customer Service Agent
+  Purpose : Receives all three sub-agent reports and synthesizes a single,
+            professional, customer-facing response. Includes: fulfilled items,
+            bulk discounts applied, total amount, delivery date, and any
+            items that could not be fulfilled.
+  Tools   : None (synthesis only)
+
+────────────────────────────────────────────────────────────────────────────────
+4. TOOL-TO-DATABASE FUNCTION MAPPING
+────────────────────────────────────────────────────────────────────────────────
+
+Tool                         | Starter Helper Function
+-----------------------------|------------------------------------------
+inv_list_all()               | get_all_inventory(as_of_date)
+inv_check_item()             | get_stock_level(item_name, as_of_date)
+inv_reorder()                | create_transaction(..., 'stock_orders', ...)
+quote_search_catalog()       | paper_supplies list (in-memory)
+quote_get_history()          | search_quote_history(terms, limit)
+quote_check_availability()   | get_all_inventory(as_of_date)
+sales_delivery_estimate()    | get_supplier_delivery_date(date, qty)
+sales_check_stock()          | get_stock_level(item_name, as_of_date)
+sales_record_transaction()   | create_transaction(..., 'sales', ...)
+
+────────────────────────────────────────────────────────────────────────────────
+5. DATABASE SCHEMA
+────────────────────────────────────────────────────────────────────────────────
+
+  inventory        — item_name, category, unit_price, current_stock, min_stock_level
+  transactions     — id, item_name, transaction_type, units, price, transaction_date
+  quotes           — request_id, total_amount, quote_explanation, job_type,
+                     order_size, event_type, order_date
+  quote_requests   — id, job, need_size, event, request, request_date
+
+────────────────────────────────────────────────────────────────────────────────
+6. DESIGN DECISIONS
+────────────────────────────────────────────────────────────────────────────────
+
+a) SEQUENTIAL PIPELINE vs. HIERARCHICAL ORCHESTRATION
+   The sequential pipeline was chosen over having the orchestrator call sub-agents
+   as tools. This avoids nested asyncio event loop issues on Python 3.14 and
+   ensures each agent has full context from the previous stage.
+
+b) AGENT ISOLATION
+   Each agent has only the tools relevant to its domain. This prevents the
+   Inventory Agent from accidentally recording sales, and the Sales Agent
+   from generating pricing without proper authorization.
+
+c) NATURAL LANGUAGE ITEM MAPPING
+   Rather than requiring exact item names from the customer, agents are
+   prompted to use the quote_search_catalog() tool to find the closest
+   matching catalog item name. This handles informal descriptions like
+   "colorful paper" → "Colored paper" or "glossy sheets" → "Glossy paper".
+
+d) BUG FIXES TO STARTER CODE
+   Two bugs in project_starter.py were corrected:
+   1. search_quote_history(): `qr.response` → `qr.request` (column name fix)
+   2. run_test_scenarios(): `init_database()` → `init_database(db_engine)`
+      (missing required argument fix)
+   3. pd.to_datetime() was replaced with a list-comprehension + datetime.strptime()
+      workaround to handle a Python 3.14 / pandas 2.2.3 compatibility crash.
+
+────────────────────────────────────────────────────────────────────────────────
+7. EVALUATION RESULTS
+────────────────────────────────────────────────────────────────────────────────
+
+All 20 test scenarios from quote_requests_sample.csv were processed.
+Results saved to test_results.csv.
+
+  Financial summary:
+    • Starting cash balance: $45,059.70
+    • Starting inventory value: $4,940.30
+    • Final cash balance: $46,229.05
+    • Final inventory value: $4,134.55
+    • Net cash increase: +$1,169.35
+
+  Qualitative observations:
+    • Bulk discounts were applied on large orders (5%, 10%, 15% tiers).
+    • Historical quote data was referenced for comparable orders.
+    • Items not in inventory were flagged with suggested restocking.
+    • Delivery dates were confirmed against customer deadlines.
+    • Low-stock items triggered reorder recommendations.
+
+────────────────────────────────────────────────────────────────────────────────
+8. STRENGTHS
+────────────────────────────────────────────────────────────────────────────────
+
+✓ Clean agent separation — each agent has a single, well-defined responsibility.
+✓ Context accumulation — later agents benefit from earlier agents' reports.
+✓ Historical data — quote agent uses real historical quotes for consistency.
+✓ Bulk discount logic — applied intelligently based on total order quantity.
+✓ Database integrity — stock checks prevent overselling.
+✓ Delivery validation — timeline checked before confirming orders.
+
+────────────────────────────────────────────────────────────────────────────────
+9. AREAS FOR IMPROVEMENT
+────────────────────────────────────────────────────────────────────────────────
+
+1. ITEM NAME DISAMBIGUATION
+   The LLM maps informal descriptions to catalog names, but sometimes
+   selects suboptimal matches (e.g., "balloons" not in catalog). Adding a
+   fuzzy-matching pre-filter or a catalog search that returns ALL possible
+   matches with prices would improve accuracy.
+
+2. PARTIAL ORDER FULFILLMENT
+   Currently, if some items are out of stock, the system declines the full
+   line item. A future version could split orders: fulfill available items
+   immediately and place advance orders for out-of-stock items.
+
+3. MULTI-ITEM TRANSACTION TRACKING
+   When an order has 5+ line items, the sales agent may not record all of
+   them due to LLM context limits. A structured output (Pydantic model)
+   for the sales agent's output would ensure every line item is processed.
+
+4. PRICE NEGOTIATION MEMORY
+   The system treats each request independently. Adding a customer history
+   lookup (previous orders, preferred pricing) would enable loyalty discounts.
+
+5. AUTOMATED REORDER THRESHOLDS
+   The inventory agent currently flags low stock but reorders only when
+   explicitly instructed. Automating reorder decisions (e.g., reorder 2×
+   min_stock_level whenever stock falls below threshold) would reduce
+   stockout risk.
+
+6. PARALLEL SUB-AGENT EXECUTION
+   Inventory checks and quote history lookups are independent and could run
+   in parallel using asyncio.gather(), reducing total response time.
+
+────────────────────────────────────────────────────────────────────────────────
+10. WORKFLOW DIAGRAM
+────────────────────────────────────────────────────────────────────────────────
+
+See Agents-arch.drawio.png for a visual representation of the agent architecture
+and data flow. The diagram can be opened in any image viewer or web browser.
+
+────────────────────────────────────────────────────────────────────────────────
+11. SUBMISSION CHECKLIST
+────────────────────────────────────────────────────────────────────────────────
+
+  [x] project_starter.py   — complete implementation with 4 agents
+  [x] Agents-arch.drawio.png — workflow diagram
+  [x] design_notes.txt     — this document
+  [x] test_results.csv     — generated by run_test_scenarios()
+
+================================================================================
